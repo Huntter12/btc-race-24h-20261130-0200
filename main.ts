@@ -1,290 +1,310 @@
-// BTC scalp-race bot: dip-grid scalper + ignition leg-rider, long only, one asset (CBBTC).
+// Dip-grid + ignition-rider bot for btc-race-24h-20261130-0200.
 //
-// Design (swept on the frozen 24h dev window with an exact integer simulator that
-// reproduces the official grader's buy-and-hold grade to the micro-unit, including
-// constant-product pool-walking fills and the harness's order checks):
+// Long-only cbBTC bot on 1-minute bars, $1,000 of paper money. Two legs that
+// work side by side in one position:
 //
-//   GRID (trade-count engine): buy $100 rungs when the close dips 12 bps below
-//   the 10-bar EMA, scale in $100 more each time price falls a further 8 bps
-//   below the last grid rung's fill price (max 5 grid rungs = $500). Each grid
-//   rung exits at +80 bps vs its own fill price. The whole grid sub-position
-//   exits in ONE sell order on -100 bps vs its cost, on a -60 bps trailing stop
-//   from its peak value, or after 240 bars held if at/above cost.
-//   RIDER (leg engine): when the close jumps >= 50 bps over the last 10 closes and
-//   no rider is active (30-bar cooldown after a rider exit), buy with all remaining
-//   cash up to $500. The rider sub-position exits in ONE sell order on +300 bps vs
-//   its cost, on -40 bps vs its cost, or on a -100 bps trailing stop from its peak.
-//   The two sub-positions are tracked separately (own qty, cost, peak); exits of
-//   one never liquidate the other (except the min-notional fallback below).
+//  * A dip grid. When flat and the close sits at least 12 bps under the
+//    10-bar EMA, buy a first $100 rung. While 1-4 grid rungs are held and the
+//    close falls at least 8 bps under the last rung's fill price, add one
+//    more $100 rung (at most five). Each rung takes profit on its own at
+//    +80 bps over its own cost. The whole grid exits in one order on a
+//    -100 bps stop against its cost, a -60 bps trailing give-back from its
+//    peak value, or after 240 held bars when it is at or above cost.
 //
-// Order-id discipline (learned the hard way: the first graded version reused one
-// client id per rung, a fill-rejected sell burned that id forever and the run
-// collected 1,330 duplicate-id rejections): EVERY emitted order gets a fresh
-// client id that is never reused, and a fill is matched to its rung through a
-// map from that fresh id. A sell whose value at the decision close is under the
-// $100 minimum notional is never sent per-rung: sub-position exits are single
-// orders for the whole sub-position (always >= $100 in practice), and if one ever
-// would be under $100 while another sub-position is still held, the bot sells the
-// whole position instead (emptying it exempts the sale from the minimum).
+//  * An ignition rider. When no rider is active, at least 30 bars have passed
+//    since the last rider exit, and the close is at least 50 bps above the
+//    close 10 bars ago, spend the remaining cash up to $500 on one rider
+//    position. The rider exits in one order at +300 bps over its cost, at
+//    -40 bps under its cost, or after giving back 100 bps from its peak.
 //
-// Why this shape: 1-minute cbBTC returns are ~0.7 bps median; a round trip costs
-// ~15 bps at $100 size and ~43 bps at $1,000, so frequent tiny scalps and
-// EMA-cross / momentum-chasing families all lost heavily in the sweep (-$9 to
-// -$227). The only robustly positive families were deep-dip grids (TP 60-70 bps
-// plateau) and riding the rare 10-minute jump that starts a multi-hour leg.
-// Simulator result of this exact logic on this campaign's 24h dev window:
-// net PnL +$7.99, 19 trades, max drawdown 0.7%, zero rejected orders
-// (first half -$2.81 / 6 trades, second half +$8.82 / 14 trades). Out-of-sample
-// 24h windows: +$9.22 / 16 trades and +$6.75 / 37 trades — worst case +$6.75,
-// a robust plateau, not an overfit spike. Neighbouring TP 65 gives +$7.19;
-// TP 80 is the plateau centre.
+// Money is kept in bigint at the protocol scales (a quantity at a price is
+// worth qty * price / 10^7 quote units); float64 is used only for the EMA
+// and the bps comparisons on closes. No network, no wall clock, no
+// randomness, no files: two runs on the same bars emit the same orders.
 //
-// Determinism: no clock, no environment, no randomness, no network, no files.
-// All decisions come from the bars in each batch. Float64 indicators only
-// (EMA, thresholds); money math is bigint at the protocol scales.
-//
-// Orders cap slippage at 100 bps vs the decision close, like the kit baselines.
+// Order discipline: every emitted order gets a fresh client id from the
+// harness, never reused, and the id maps to what the order does, so each
+// fill is folded into the right rung or sub-position. A partial sell is
+// never sent under the $100 minimum notional: sub-position exits are single
+// orders for the whole sub-position, and when one would fall under $100
+// while the other sub-position is still held, the whole position is sold
+// instead (emptying the position exempts the sale from the minimum).
 
-import { runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
-const MIN_NOTIONAL = 100_000_000n; // $100 in quote units
-const RUNG = 100_000_000n; // $100 grid rung
-const GRID_MAX_RUNGS = 5;
-const RIDER_CAP = 500_000_000n; // $500
-const EMA_SPAN = 10;
-const GRID_DIP_BPS = 0.0012; // first rung 12 bps below EMA(10)
-const GRID_STEP_BPS = 0.0008; // scale in 8 bps below last grid rung entry
-const GRID_TP = 1.0080; // per-rung take profit, +80 bps vs its fill price
-const GRID_STOP = 0.99; // grid sub-position stop, -100 bps vs cost
-const GRID_TRAIL = 0.994; // grid sub-position trailing stop, -60 bps vs peak
-const GRID_MAX_HOLD = 240;
-const RIDER_TRIG = 1.005; // ignition: +50 bps over 10 closes
-const RIDER_TP = 1.03; // +300 bps vs rider cost
-const RIDER_STOP = 0.996; // -40 bps vs rider cost
-const RIDER_TRAIL = 0.99; // -100 bps vs rider peak value
-const RIDER_COOLDOWN = 30;
+const SYMBOL = 'CBBTC';
+
+// Sizes, all in quote units (1 USDC = 1_000_000).
+const GRID_RUNG = 100_000_000n; // $100 per grid rung
+const RIDER_MAX = 500_000_000n; // $500 maximum rider buy
+const MIN_PARTIAL_SELL = 100_000_000n; // $100 minimum for a partial sell
 const MAX_SLIPPAGE_BPS = 100;
 
+// Strategy constants.
+const EMA_PERIOD = 10;
+const FIRST_RUNG_DIP_BPS = 12; // flat entry: close this far under the EMA
+const SCALE_IN_DIP_BPS = 8; // add a rung this far under the last fill
+const MAX_GRID_RUNGS = 5;
+const GRID_RUNG_TP_BPS = 80; // single-rung take-profit over its own cost
+const GRID_STOP_BPS = 100; // whole-grid stop under its cost
+const GRID_TRAIL_BPS = 60; // whole-grid trailing give-back under its peak
+const GRID_STALE_BARS = 240; // whole-grid time exit, at or above cost
+const RIDER_TP_BPS = 300; // rider take-profit over its cost
+const RIDER_STOP_BPS = 40; // rider stop under its cost
+const RIDER_TRAIL_BPS = 100; // rider trailing give-back under its peak
+const IGNITION_MOMENTUM_BPS = 50; // close over the close 10 bars ago
+const IGNITION_LOOKBACK = 10; // bars back for the momentum read
+const IGNITION_COOLDOWN_BARS = 30; // bars after a rider exit before re-entry
+const WARMUP_CLOSES = 10; // closes needed before any trading decision
+
+const BPS = 10_000n;
+
+/** True when value sits at least `bps` above base (integer bps math). */
+function atLeastBps(value: bigint, base: bigint, bps: number): boolean {
+  return value * BPS >= base * (BPS + BigInt(bps));
+}
+
+/** True when value sits at least `bps` below base (integer bps math). */
+function atMostBps(value: bigint, base: bigint, bps: number): boolean {
+  return value * BPS <= base * (BPS - BigInt(bps));
+}
+
 interface Rung {
-  uid: number;
+  id: number;
   qty: bigint;
-  cost: bigint; // value(qty, fill price): the rung's market value at entry
-  entryPx: bigint; // fill price, price scale 5
+  /** Market value of the rung at its fill price, in quote units. */
+  cost: bigint;
+  /** Fill price, raw at price scale 5. */
+  fillPrice: bigint;
   rider: boolean;
 }
 
 type SellTarget =
-  | { kind: 'rung'; uid: number }
-  | { kind: 'sub'; rider: boolean }
+  | { kind: 'rung'; rungId: number }
+  | { kind: 'rider' }
+  | { kind: 'grid' }
   | { kind: 'all' };
 
-/** qty * price / 10^7: value of qty at price (qty scale 8, price scale 5, quote 6). */
-function value(qty: bigint, price: bigint): bigint {
-  return (qty * price) / 10_000_000n;
-}
+// ---------------------------------------------------------------- state
 
-const closes: number[] = []; // closes in dollars (float64), oldest first
+/** Closes in dollars, oldest first. */
+const closes: number[] = [];
+/** 10-bar EMA of closes in dollars; null until the first close seeds it. */
 let ema: number | null = null;
+/** Open rungs, in the order their buys filled. */
 const rungs: Rung[] = [];
-let nextUid = 1;
-const sellTargets = new Map<number, SellTarget>(); // fresh sell emission id -> what it sells
+let nextRungId = 1;
+/** client_id -> is this buy a rider buy? */
+const buyIntents = new Map<string, boolean>();
+/** client_id -> what this sell removes. */
+const sellIntents = new Map<string, SellTarget>();
 let riderActive = false;
-let lastRiderExitSeq = -1_000_000_000;
-let riderPeak: number | null = null;
-let gridPeak: number | null = null;
-let held = 0; // bars since the last buy fill while a position is held
+/** Batch seq of the last rider exit, null when no rider has ever exited. */
+let lastRiderExitSeq: number | null = null;
+/** Peak dollar value (quote units) of each open sub-position, this run. */
+let riderPeak = 0n;
+let gridPeak = 0n;
+/** Bars held since the last rider buy fill, while a position is open. */
+let heldBars = 0;
 
-function sub(flag: boolean): { qty: bigint; cost: bigint } {
-  let qty = 0n;
-  let cost = 0n;
-  for (const r of rungs) {
-    if (r.rider === flag) {
-      qty += r.qty;
-      cost += r.cost;
-    }
-  }
-  return { qty, cost };
-}
-
-function totalQty(): bigint {
-  let q = 0n;
-  for (const r of rungs) q += r.qty;
-  return q;
-}
-
-/** Remove qty from rungs of one sub-position (or all), oldest first, pro-rating cost. */
-function removeSubQty(qty: bigint, flag: boolean | null): void {
+/** Take `qty` out of the rungs a sell target covers, pro-rating cost. */
+function removeQty(qty: bigint, target: SellTarget): void {
   let left = qty;
-  for (let i = 0; i < rungs.length && left > 0n; ) {
-    const r = rungs[i]!;
-    if (flag !== null && r.rider !== flag) {
-      i++;
+  for (const rung of rungs) {
+    if (left <= 0n) break;
+    if (target.kind === 'rung' && rung.id !== target.rungId) continue;
+    if (target.kind === 'rider' && !rung.rider) continue;
+    if (target.kind === 'grid' && rung.rider) continue;
+    const take = left < rung.qty ? left : rung.qty;
+    if (take === rung.qty) {
+      rung.qty = 0n;
+      rung.cost = 0n;
+    } else {
+      rung.cost = (rung.cost * (rung.qty - take)) / rung.qty;
+      rung.qty -= take;
+    }
+    left -= take;
+  }
+  for (let i = rungs.length - 1; i >= 0; i--) {
+    if (rungs[i]!.qty === 0n) rungs.splice(i, 1);
+  }
+}
+
+// ---------------------------------------------------------------- per bar
+
+function onBatch(state: BarsState, batch: Batch): OrderInput[] {
+  // 1. Fold the fills of the previous bar's orders.
+  for (const fill of batch.fills) {
+    if (fill.status !== 'filled') {
+      buyIntents.delete(fill.client_id);
+      sellIntents.delete(fill.client_id);
       continue;
     }
-    if (r.qty <= left) {
-      left -= r.qty;
-      rungs.splice(i, 1);
+    if (fill.side === 'buy') {
+      const isRider = buyIntents.get(fill.client_id);
+      buyIntents.delete(fill.client_id);
+      if (isRider === undefined) continue;
+      const qty = BigInt(fill.qty);
+      const price = BigInt(fill.price);
+      rungs.push({
+        id: nextRungId++,
+        qty,
+        cost: state.value(SYMBOL, qty, price),
+        fillPrice: price,
+        rider: isRider,
+      });
+      if (isRider) {
+        riderActive = true;
+        heldBars = 0;
+      }
     } else {
-      r.cost = (r.cost * (r.qty - left)) / r.qty;
-      r.qty -= left;
-      left = 0n;
-      i++;
-    }
-  }
-}
-
-function afterSellFill(): void {
-  if (!rungs.some((r) => r.rider)) {
-    if (riderActive) lastRiderExitSeq = currentSeq;
-    riderActive = false;
-    riderPeak = null;
-  }
-  if (rungs.length === 0) {
-    gridPeak = null;
-    held = 0;
-  }
-}
-
-let currentSeq = -1;
-
-await runBars({
-  onBatch(state: BarsState, batch) {
-    if (state.warmingUp) return [];
-    const seq = batch.seq;
-    currentSeq = seq;
-
-    // 1. Fold in the fills of the orders decided on the previous batch.
-    for (const f of batch.fills) {
-      if (f.status !== 'filled') continue;
-      if (f.client_id.startsWith('b')) {
-        const idPart = f.client_id.slice(1);
-        // Rider buys carry a trailing 'r': b<uid>r.
-        const rider = idPart.endsWith('r');
-        const uid = Number(rider ? idPart.slice(0, -1) : idPart);
-        const qty = BigInt(f.qty);
-        const price = BigInt(f.price);
-        rungs.push({ uid, qty, cost: value(qty, price), entryPx: price, rider });
-        if (rider) riderActive = true;
-        held = 0;
-      } else if (f.client_id.startsWith('s')) {
-        const emission = Number(f.client_id.slice(1));
-        const target = sellTargets.get(emission);
-        sellTargets.delete(emission);
-        if (target === undefined) continue;
-        const qty = BigInt(f.qty);
-        if (target.kind === 'rung') {
-          const idx = rungs.findIndex((r) => r.uid === target.uid);
-          if (idx >= 0) {
-            const r = rungs[idx]!;
-            if (qty >= r.qty) rungs.splice(idx, 1);
-            else {
-              r.cost = (r.cost * (r.qty - qty)) / r.qty;
-              r.qty -= qty;
-            }
-          }
-        } else if (target.kind === 'sub') {
-          removeSubQty(qty, target.rider);
-        } else {
-          removeSubQty(qty, null);
+      const target = sellIntents.get(fill.client_id);
+      sellIntents.delete(fill.client_id);
+      if (target === undefined) continue;
+      removeQty(BigInt(fill.qty), target);
+      if (!rungs.some((r) => r.rider)) {
+        if (riderActive) {
+          riderActive = false;
+          lastRiderExitSeq = state.seq;
         }
-        afterSellFill();
+        riderPeak = 0n;
       }
+      if (!rungs.some((r) => !r.rider)) gridPeak = 0n;
+      if (rungs.length === 0) heldBars = 0;
     }
+  }
 
-    // 2. Update indicators from this batch's bar (one symbol, CBBTC).
-    const bar: Bar | undefined = batch.bars[0];
-    if (bar === undefined) return [];
-    const close = Number(bar.c) / 100_000;
-    closes.push(close);
-    ema = ema === null ? close : ema + (2 / (EMA_SPAN + 1)) * (close - ema);
-    if (state.positions.size > 0) held += 1;
+  // 2. Update indicators from this bar's close; count a held bar.
+  const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+  if (bar === undefined) return [];
+  const closeRaw = BigInt(bar.c);
+  const closeUsd = Number(bar.c) / 100_000;
+  closes.push(closeUsd);
+  ema = ema === null ? closeUsd : ema + (2 / (EMA_PERIOD + 1)) * (closeUsd - ema);
+  if (rungs.length > 0) heldBars += 1;
+  if (closes.length < WARMUP_CLOSES) return [];
+  if (state.warmingUp) return [];
 
-    if (seq < 10 || ema === null) return [];
-
-    const closePx = BigInt(bar.c);
-    const orders: (BuyInput | SellInput)[] = [];
-    let cashLeft = state.cash;
-    const eq = state.equity;
-
-    /** Emit one fresh-id sell for a whole sub-position (or the whole position). */
-    const sellSub = (flag: boolean): void => {
-      const s = sub(flag);
-      if (s.qty === 0n) return;
-      const all = totalQty();
-      if (value(s.qty, closePx) < MIN_NOTIONAL && s.qty !== all) {
-        // Under the minimum while another sub-position is held: empty everything.
-        const emission = nextUid++;
-        sellTargets.set(emission, { kind: 'all' });
-        orders.push({ side: 'sell', symbol: 'CBBTC', qty: all, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${emission}` });
-        return;
-      }
-      const emission = nextUid++;
-      sellTargets.set(emission, { kind: 'sub', rider: flag });
-      orders.push({ side: 'sell', symbol: 'CBBTC', qty: s.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${emission}` });
-    };
-
-    /** Emit one fresh-id sell for a single rung (its value at TP is always >= $100). */
-    const sellRung = (r: Rung): void => {
-      const emission = nextUid++;
-      sellTargets.set(emission, { kind: 'rung', uid: r.uid });
-      orders.push({ side: 'sell', symbol: 'CBBTC', qty: r.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${emission}` });
-    };
-
-    const rq = sub(true);
-    const gq = sub(false);
-
-    // 3a. Rider sub-position exits (one order for the whole rider sub-position).
-    if (rq.qty > 0n) {
-      const rv = Number(value(rq.qty, closePx));
-      riderPeak = riderPeak === null ? rv : Math.max(riderPeak, rv);
-      if (rv >= Number(rq.cost) * RIDER_TP || rv <= Number(rq.cost) * RIDER_STOP || (riderPeak !== null && rv <= riderPeak * RIDER_TRAIL)) {
-        sellSub(true);
-      }
+  // Sub-position aggregates at the decision close.
+  let riderQty = 0n;
+  let riderCost = 0n;
+  let gridQty = 0n;
+  let gridCost = 0n;
+  for (const rung of rungs) {
+    if (rung.rider) {
+      riderQty += rung.qty;
+      riderCost += rung.cost;
+    } else {
+      gridQty += rung.qty;
+      gridCost += rung.cost;
     }
+  }
+  const riderValue = state.value(SYMBOL, riderQty, closeRaw);
+  const gridValue = state.value(SYMBOL, gridQty, closeRaw);
+  const totalQty = riderQty + gridQty;
 
-    // 3b. Grid sub-position exits, per-rung TP, scale-in.
-    if (gq.qty > 0n) {
-      const gv = Number(value(gq.qty, closePx));
-      gridPeak = gridPeak === null ? gv : Math.max(gridPeak, gv);
-      if (gv <= Number(gq.cost) * GRID_STOP || (gridPeak !== null && gv <= gridPeak * GRID_TRAIL) || (held >= GRID_MAX_HOLD && gv >= Number(gq.cost))) {
-        sellSub(false);
+  // 3. Rider exits, checked first. Track the peak, then test the three exits.
+  let riderExit = false;
+  if (riderQty > 0n) {
+    if (riderValue > riderPeak) riderPeak = riderValue;
+    riderExit =
+      atLeastBps(riderValue, riderCost, RIDER_TP_BPS) ||
+      atMostBps(riderValue, riderCost, RIDER_STOP_BPS) ||
+      atMostBps(riderValue, riderPeak, RIDER_TRAIL_BPS);
+  }
+
+  // 4. Grid exits. Track the peak, then test stop, trailing, and stale exits.
+  let gridExit = false;
+  if (gridQty > 0n) {
+    if (gridValue > gridPeak) gridPeak = gridValue;
+    gridExit =
+      atMostBps(gridValue, gridCost, GRID_STOP_BPS) ||
+      atMostBps(gridValue, gridPeak, GRID_TRAIL_BPS) ||
+      (heldBars >= GRID_STALE_BARS && gridValue >= gridCost);
+  }
+
+  const orders: OrderInput[] = [];
+  let cashBudget = state.cash;
+
+  function emitSell(qty: bigint, target: SellTarget): void {
+    if (qty <= 0n || orders.length >= 16) return;
+    const clientId = state.clientId();
+    sellIntents.set(clientId, target);
+    orders.push({ side: 'sell', client_id: clientId, symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+  }
+
+  function emitBuy(notional: bigint, rider: boolean): void {
+    if (notional <= 0n || notional > cashBudget || orders.length >= 16) return;
+    const clientId = state.clientId();
+    buyIntents.set(clientId, rider);
+    orders.push({ side: 'buy', client_id: clientId, symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    cashBudget -= notional;
+  }
+
+  // Sub-position exits. A sell under $100 while the other sub-position is
+  // still held becomes a whole-position sell instead; a sub-position that
+  // IS the whole position is exempt from the minimum.
+  let soldEverything = false;
+  if (riderExit || gridExit) {
+    if (riderExit && gridExit) {
+      emitSell(totalQty, { kind: 'all' });
+      soldEverything = true;
+    } else if (riderExit) {
+      if (riderValue >= MIN_PARTIAL_SELL || gridQty === 0n) {
+        emitSell(riderQty, { kind: 'rider' });
       } else {
-        for (const r of rungs) {
-          if (!r.rider && Number(value(r.qty, closePx)) >= Number(r.cost) * GRID_TP) sellRung(r);
-        }
-        const gridRungs = rungs.filter((r) => !r.rider);
-        if (
-          gridRungs.length > 0 &&
-          gridRungs.length < GRID_MAX_RUNGS &&
-          cashLeft >= RUNG &&
-          close <= (Number(gridRungs[gridRungs.length - 1]!.entryPx) / 100_000) * (1 - GRID_STEP_BPS)
-        ) {
-          const uid = nextUid++;
-          orders.push({ side: 'buy', symbol: 'CBBTC', notional_quote_units: RUNG, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${uid}` });
-          cashLeft -= RUNG;
-        }
+        emitSell(totalQty, { kind: 'all' });
+        soldEverything = true;
+      }
+    } else {
+      if (gridValue >= MIN_PARTIAL_SELL || riderQty === 0n) {
+        emitSell(gridQty, { kind: 'grid' });
+      } else {
+        emitSell(totalQty, { kind: 'all' });
+        soldEverything = true;
       }
     }
+  }
 
-    // 3c. Rider ignition (buy with remaining cash, capped) or grid first rung.
-    const tenAgo = closes[closes.length - 11];
-    if (!riderActive && seq - lastRiderExitSeq >= RIDER_COOLDOWN && tenAgo !== undefined && close >= tenAgo * RIDER_TRIG) {
-      const size = cashLeft < RIDER_CAP ? cashLeft : RIDER_CAP;
-      if (size >= MIN_NOTIONAL && value(state.positions.get('CBBTC')?.qty ?? 0n, closePx) + size <= eq) {
-        const uid = nextUid++;
-        orders.push({ side: 'buy', symbol: 'CBBTC', notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${uid}r` });
-        cashLeft -= size;
-      }
-    } else if (state.positions.size === 0 && close <= ema * (1 - GRID_DIP_BPS)) {
-      const size = cashLeft < RUNG ? cashLeft : RUNG;
-      if (size >= MIN_NOTIONAL) {
-        const uid = nextUid++;
-        orders.push({ side: 'buy', symbol: 'CBBTC', notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${uid}` });
-        cashLeft -= size;
+  // Grid rung take-profits and scale-in, only while the grid is not
+  // exiting as a whole and was not just sold with everything else.
+  if (!gridExit && !soldEverything) {
+    for (const rung of rungs) {
+      if (rung.rider) continue;
+      const value = state.value(SYMBOL, rung.qty, closeRaw);
+      if (value >= MIN_PARTIAL_SELL && atLeastBps(value, rung.cost, GRID_RUNG_TP_BPS)) {
+        emitSell(rung.qty, { kind: 'rung', rungId: rung.id });
       }
     }
+    const gridRungs = rungs.filter((r) => !r.rider);
+    if (gridRungs.length >= 1 && gridRungs.length < MAX_GRID_RUNGS && cashBudget >= GRID_RUNG) {
+      const last = gridRungs[gridRungs.length - 1]!;
+      const lastFillUsd = Number(last.fillPrice) / 100_000;
+      if (closeUsd <= lastFillUsd * (1 - SCALE_IN_DIP_BPS / 10_000)) {
+        emitBuy(GRID_RUNG, false);
+      }
+    }
+  }
 
-    // Sells first (already), at most 16 orders.
-    return orders.slice(0, 16);
-  },
-});
+  // 5. Ignition rider, else a first grid rung when flat.
+  const cooledDown = lastRiderExitSeq === null || state.seq - lastRiderExitSeq >= IGNITION_COOLDOWN_BARS;
+  let ignition = false;
+  if (!riderActive && cooledDown && closes.length > IGNITION_LOOKBACK) {
+    const tenBarsAgo = closes[closes.length - 1 - IGNITION_LOOKBACK]!;
+    ignition = closeUsd >= tenBarsAgo * (1 + IGNITION_MOMENTUM_BPS / 10_000);
+  }
+  if (ignition) {
+    const notional = cashBudget < RIDER_MAX ? cashBudget : RIDER_MAX;
+    emitBuy(notional, true);
+  } else if (rungs.length === 0 && ema !== null && closeUsd <= ema * (1 - FIRST_RUNG_DIP_BPS / 10_000)) {
+    if (cashBudget >= GRID_RUNG) emitBuy(GRID_RUNG, false);
+  }
+
+  // 6. Order discipline is enforced above: fresh client ids from the
+  // harness for every order, fills matched through the intent maps, no
+  // partial sell under $100, slippage capped at 100 bps, at most 16
+  // orders per bar (this path emits at most 8).
+  return orders;
+}
+
+await runBars({ onBatch });
